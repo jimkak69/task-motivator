@@ -1,10 +1,11 @@
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View, Text, TextInput, StyleSheet, TouchableOpacity, Switch, ScrollView, Modal, Platform, ActivityIndicator
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import * as Notifications from 'expo-notifications';
 
 const AddTask = ({ onClose, onAddTask }) => {
   const [title, setTitle] = useState('');
@@ -23,6 +24,73 @@ const AddTask = ({ onClose, onAddTask }) => {
   const [showTimePicker, setShowTimePicker] = useState(false);
 
   const tags = ['Work', 'School', 'Gym', 'Custom'];
+
+  useEffect(() => {
+    registerForPushNotificationsAsync();
+
+    const notificationListener = Notifications.addNotificationReceivedListener(notification => {
+      console.log('Notification Received:', notification);
+    });
+
+    const responseListener = Notifications.addNotificationResponseReceivedListener(response => {
+      console.log('Notification Response:', response);
+    });
+
+    Notifications.setNotificationHandler({
+        handleNotification: async () => ({
+          shouldShowBanner: true,
+          shouldShowList: true,
+          shouldPlaySound: true,
+          shouldSetBadge: false,
+        }),
+      });
+
+    return () => {
+      Notifications.removeNotificationSubscription(notificationListener);
+      Notifications.removeNotificationSubscription(responseListener);
+    };
+  }, []);
+
+  async function registerForPushNotificationsAsync() {
+    if (Platform.OS === 'android') {
+      await Notifications.setNotificationChannelAsync('default', {
+        name: 'default',
+        importance: Notifications.AndroidImportance.MAX,
+        vibrationPattern: [0, 250, 250, 250],
+        lightColor: '#FF231F7C',
+      });
+    }
+
+    const { status: existingStatus } = await Notifications.getPermissionsAsync();
+    let finalStatus = existingStatus;
+    if (existingStatus !== 'granted') {
+      const { status } = await Notifications.requestPermissionsAsync();
+      finalStatus = status;
+    }
+    if (finalStatus !== 'granted') {
+      alert('Failed to get push token for push notification!');
+      return;
+    }
+
+    try {
+        const token = (await Notifications.getExpoPushTokenAsync({
+            projectId: process.env.EXPO_PUBLIC_PROJECT_ID,
+        })).data;
+        console.log('Expo push token:', token);
+    } catch (e) {
+        console.error("Failed to get push token", e);
+    }
+  }
+
+  async function schedulePushNotification(date, title) {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: "Task Reminder: " + title,
+        body: 'Your task is due soon!',
+      },
+      trigger: { date },
+    });
+  }
 
   // Handlers for Date and Time Pickers
   const onDateChange = (event, selectedDate) => {
@@ -67,6 +135,9 @@ const AddTask = ({ onClose, onAddTask }) => {
 
     try {
         await onAddTask(newTask);
+        // Schedule notification
+        const notificationDate = new Date(`${newTask.date}T${time.toTimeString().split(' ')[0]}`);
+        schedulePushNotification(notificationDate, title);
     } catch (error) {
         console.error("Error in onAddTask:", error);
         setIsSubmitting(false); // Allow user to try again if task creation fails

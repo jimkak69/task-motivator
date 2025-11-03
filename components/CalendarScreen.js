@@ -3,8 +3,10 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, FlatList, Modal, TextInput, Button, Platform, ScrollView } from 'react-native';
 import { Calendar } from 'react-native-calendars';
 import { Ionicons } from '@expo/vector-icons';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import { db, auth } from '../firebase';
 import { collection, addDoc, query, where, onSnapshot } from "firebase/firestore";
+import * as Notifications from 'expo-notifications';
 
 const TaskItem = ({ item }) => (
     <View style={styles.taskItem}>
@@ -20,6 +22,11 @@ const TaskItem = ({ item }) => (
 
 const EventItem = ({ item }) => (
     <View style={styles.taskItem}>
+        {item.time &&
+            <View style={styles.taskTiming}>
+                <Text style={styles.taskTime}>{item.time}</Text>
+            </View>
+        }
         <View style={styles.taskDetails}>
             <Text style={styles.taskTitle}>{item.title}</Text>
         </View>
@@ -31,7 +38,14 @@ const CalendarScreen = ({ isVisible, onClose, tasks }) => {
   const [isAddEventModalVisible, setAddEventModalVisible] = useState(false);
   const [events, setEvents] = useState([]);
   const [newEventTitle, setNewEventTitle] = useState('');
+  const [newEventTime, setNewEventTime] = useState(new Date());
+  const [showTimePicker, setShowTimePicker] = useState(false);
+  const [isTimeSet, setIsTimeSet] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [notificationType, setNotificationType] = useState(null);
+  const [showCustomDatePicker, setShowCustomDatePicker] = useState(false);
+  const [customNotificationDate, setCustomNotificationDate] = useState(new Date());
+
 
   useEffect(() => {
     if (!auth.currentUser) return;
@@ -47,6 +61,76 @@ const CalendarScreen = ({ isVisible, onClose, tasks }) => {
 
     return () => unsubscribe();
   }, [auth.currentUser]);
+
+  useEffect(() => {
+    registerForPushNotificationsAsync();
+
+    const notificationListener = Notifications.addNotificationReceivedListener(notification => {
+      // You can handle the notification here, e.g., show an in-app message
+      console.log('Notification Received:', notification);
+    });
+
+    const responseListener = Notifications.addNotificationResponseReceivedListener(response => {
+      console.log('Notification Response:', response);
+      // Handle user interaction with the notification
+    });
+
+    Notifications.setNotificationHandler({
+        handleNotification: async () => ({
+          shouldShowBanner: true,
+          shouldShowList: true,
+          shouldPlaySound: true,
+          shouldSetBadge: false,
+        }),
+      });
+
+    return () => {
+      Notifications.removeNotificationSubscription(notificationListener);
+      Notifications.removeNotificationSubscription(responseListener);
+    };
+  }, []);
+
+  async function registerForPushNotificationsAsync() {
+    if (Platform.OS === 'android') {
+        await Notifications.setNotificationChannelAsync('default', {
+            name: 'default',
+            importance: Notifications.AndroidImportance.MAX,
+            vibrationPattern: [0, 250, 250, 250],
+            lightColor: '#FF231F7C',
+        });
+    }
+
+    const { status: existingStatus } = await Notifications.getPermissionsAsync();
+    let finalStatus = existingStatus;
+    if (existingStatus !== 'granted') {
+        const { status } = await Notifications.requestPermissionsAsync();
+        finalStatus = status;
+    }
+    if (finalStatus !== 'granted') {
+        alert('Failed to get push token for push notification!');
+        return;
+    }
+
+    try {
+        const token = (await Notifications.getExpoPushTokenAsync({
+            projectId: process.env.EXPO_PUBLIC_PROJECT_ID,
+        })).data;
+        console.log('Expo push token:', token);
+    } catch (e) {
+        console.error("Failed to get push token", e);
+    }
+  }
+
+
+  async function schedulePushNotification(date, title) {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: "Reminder: " + title,
+        body: 'Your event is starting soon!',
+      },
+      trigger: { date },
+    });
+  }
 
   const handleAddEvent = async () => {
     if (isSubmitting) return;
@@ -64,13 +148,35 @@ const CalendarScreen = ({ isVisible, onClose, tasks }) => {
     const eventDate = selectedDate;
 
     try {
-        await addDoc(collection(db, "events"), {
+        const eventData = {
             title: newEventTitle,
             date: eventDate,
             userId: auth.currentUser.uid
-        });
+        };
+        if (isTimeSet) {
+            eventData.time = newEventTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        }
+
+        const docRef = await addDoc(collection(db, "events"), eventData);
+
+        if (notificationType) {
+            let notificationDate = new Date(`${eventDate}T${newEventTime.toTimeString().split(' ')[0]}`);
+            if (notificationType === 'at_time') {
+                // Already set
+            } else if (notificationType === '1_hour_before') {
+                notificationDate.setHours(notificationDate.getHours() - 1);
+            } else if (notificationType === '1_day_before') {
+                notificationDate.setDate(notificationDate.getDate() - 1);
+            } else if (notificationType === 'custom') {
+                notificationDate = customNotificationDate;
+            }
+            schedulePushNotification(notificationDate, newEventTitle);
+        }
+
         setNewEventTitle('');
         setAddEventModalVisible(false);
+        setIsTimeSet(false); // Reset for next event
+        setNotificationType(null);
     } catch (error) {
         console.error("Error adding event: ", error);
         alert("Failed to add event.");
@@ -79,6 +185,19 @@ const CalendarScreen = ({ isVisible, onClose, tasks }) => {
     }
   };
   
+  const onTimePickerChange = (event, selectedTime) => {
+    const currentTime = selectedTime || newEventTime;
+    setShowTimePicker(Platform.OS === 'ios');
+    setNewEventTime(currentTime);
+    setIsTimeSet(true);
+  };
+
+  const onCustomDateChange = (event, selectedDate) => {
+    const currentDate = selectedDate || customNotificationDate;
+    setShowCustomDatePicker(Platform.OS === 'ios');
+    setCustomNotificationDate(currentDate);
+  };
+
   const markedDates = useMemo(() => {
     const marks = {};
     if (Array.isArray(tasks)) {
@@ -149,6 +268,36 @@ const CalendarScreen = ({ isVisible, onClose, tasks }) => {
                   value={newEventTitle}
                   onChangeText={setNewEventTitle}
                 />
+                <TouchableOpacity onPress={() => setShowTimePicker(true)} style={styles.datePickerButton}>
+                  <Text style={styles.datePickerButtonText}>{isTimeSet ? newEventTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : "Select Time"}</Text>
+                </TouchableOpacity>
+
+                {showTimePicker && (
+                  <DateTimePicker
+                    value={newEventTime}
+                    mode="time"
+                    display="default"
+                    onChange={onTimePickerChange}
+                  />
+                )}
+
+                <Text style={styles.notificationTitle}>Notify Me:</Text>
+                <View style={styles.notificationOptions}>
+                    <TouchableOpacity style={[styles.notificationButton, notificationType === 'at_time' && styles.selectedButton]} onPress={() => setNotificationType('at_time')}><Text style={styles.notificationButtonText}>At Time</Text></TouchableOpacity>
+                    <TouchableOpacity style={[styles.notificationButton, notificationType === '1_hour_before' && styles.selectedButton]} onPress={() => setNotificationType('1_hour_before')}><Text style={styles.notificationButtonText}>1 Hour Before</Text></TouchableOpacity>
+                    <TouchableOpacity style={[styles.notificationButton, notificationType === '1_day_before' && styles.selectedButton]} onPress={() => setNotificationType('1_day_before')}><Text style={styles.notificationButtonText}>1 Day Before</Text></TouchableOpacity>
+                    <TouchableOpacity style={[styles.notificationButton, notificationType === 'custom' && styles.selectedButton]} onPress={() => {setNotificationType('custom'); setShowCustomDatePicker(true);}}><Text style={styles.notificationButtonText}>Custom</Text></TouchableOpacity>
+                </View>
+
+                {showCustomDatePicker && (
+                  <DateTimePicker
+                    value={customNotificationDate}
+                    mode="datetime"
+                    display="default"
+                    onChange={onCustomDateChange}
+                  />
+                )}
+
                 <View style={styles.modalButtons}>
                   <Button title="Cancel" onPress={() => setAddEventModalVisible(false)} color="#FF3B30" />
                   <Button title="Save Event" onPress={handleAddEvent} color="#8A2BE2" disabled={isSubmitting} />
@@ -333,12 +482,46 @@ const styles = StyleSheet.create({
       justifyContent: 'space-between',
       width: '100%',
     },
+    datePickerButton: {
+      backgroundColor: '#8A2BE2',
+      padding: 10,
+      borderRadius: 5,
+      marginBottom: 20,
+    },
+    datePickerButtonText: {
+      color: 'white',
+      fontWeight: 'bold',
+    },
     listTitle: {
         fontSize: 18,
         fontWeight: 'bold',
         color: '#333',
         marginTop: 20,
         marginBottom: 10,
+    },
+    notificationTitle: {
+        fontSize: 16,
+        fontWeight: 'bold',
+        color: '#333',
+        marginBottom: 10,
+    },
+    notificationOptions: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        justifyContent: 'center',
+        marginBottom: 20,
+    },
+    notificationButton: {
+        backgroundColor: '#eee',
+        padding: 10,
+        borderRadius: 5,
+        margin: 5,
+    },
+    selectedButton: {
+        backgroundColor: '#8A2BE2',
+    },
+    notificationButtonText: {
+        color: '#333',
     },
 });
 
